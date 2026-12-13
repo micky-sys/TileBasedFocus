@@ -12,7 +12,7 @@ of focus of it from several random start positions.
     py -3 tools/af_w10_replay.py --self-check       synthetic V, 0.6 px noise, content bias, 1000-count lash,
                                                     at the tuned rig's pitch and at the 1.5 mm drive's
 
-Recorded flights are in the TUNED rig's counts (17 mm per ring turn); replay them with the default ``W10Config``,
+Recorded flights are in the TUNED rig's counts (helicoid, ~51 mm per ring turn); replay them with the default ``W10Config``,
 not ``W10Config.scaled`` -- the scale belongs to the app, which knows what is bolted to the lens today.
 """
 from __future__ import annotations
@@ -247,17 +247,16 @@ def self_check():
             e, s = super().frame(); s["n_edges"] = 0; return e, s
     af = run_engine(Cloud(), W10Config(direction=-1))
     assert af.state.value == "fail" and "gate" in af.log[-1], af.log[-1]
-    # the 1.5 mm-pitch drive (2026-11-24): 11.3x the counts per mm of glass, same motor-side lash. The scaled
-    # config must park the scaled lens in about the same number of STATIONS as the tuned rig did -- the engine
-    # works in depths, and a depth is now ~4500 c instead of 400
-    k = 17.0 / 1.5
+    # the 1.5 mm-pitch drive vs the 3-start helicoid (~51 mm/turn, HANDOFF 62): 34x the counts per mm
+    # of glass, same motor-side lash. The scaled config must park the scaled lens in about the same
+    # number of STATIONS as the tuned rig -- the engine works in depths.
+    k = 51.0 / 1.5
     for seed in range(4):
         lens = SyntheticLens(seed=seed, scale=k)
-        af = run_engine(lens, W10Config.scaled(k, direction=-1), max_frames=600)
+        af = run_engine(lens, W10Config.scaled(k, direction=-1), max_frames=1200)
         rep = af.report(); lens_err = lens.lens_pos() - lens.e0
         assert rep["state"] == "done", (seed, rep, af.log[-3:])
-        # the park spec is a 95% CI of half a depth, so the tail reaches ~0.65 depth at EITHER scale (30 seeds:
-        # rms 0.29 vs 0.30 depth, 4 vs 3 seeds past 0.5); seed 2 here is one of them
+        # the park spec is a 95% CI of half a depth, so the tail reaches ~0.65 depth at EITHER scale
         assert abs(lens_err) < 0.75 * rep["depth"], (seed, lens_err, rep["depth"], af.log[-3:])
         print(f"pitch 1.5 mm, seed {seed}: done in {rep['frames']} frames, lens error {lens_err:+.0f} c "
               f"({lens_err * 5.3e-3:+.1f} um), depth +-{rep['depth']:.0f} c")

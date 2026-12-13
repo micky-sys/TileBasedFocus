@@ -52,10 +52,10 @@ class MirrorScheduleTests(unittest.TestCase):
 
     def test_vertical_tilt_endpoints(self) -> None:
         self.assertAlmostEqual(
-            mirror_angle_for_frame(SERIAL_VERTICAL, 1), -30.0, places=6
+            mirror_angle_for_frame(SERIAL_VERTICAL, 1), -25.0, places=6
         )
         self.assertAlmostEqual(
-            mirror_angle_for_frame(SERIAL_VERTICAL, 13), 30.0, places=6
+            mirror_angle_for_frame(SERIAL_VERTICAL, 13), 25.0, places=6
         )
         self.assertAlmostEqual(
             mirror_angle_for_frame(SERIAL_VERTICAL, 7), 0.0, places=6
@@ -69,8 +69,8 @@ class LookDirectionTests(unittest.TestCase):
 
     def test_vertical_tilt_frame_1(self) -> None:
         d = look_direction_body(SERIAL_VERTICAL, 1)
-        self.assertAlmostEqual(d[2], -math.cos(math.radians(30)), places=6)
-        self.assertAlmostEqual(d[1], math.sin(math.radians(-30)), places=6)
+        self.assertAlmostEqual(d[2], -math.cos(math.radians(25)), places=6)
+        self.assertAlmostEqual(d[1], math.sin(math.radians(-25)), places=6)
 
     def test_nose_oblique_forward_at_mid(self) -> None:
         d = look_direction_body(SERIAL_NOSE_OBLIQUE, 7)

@@ -279,7 +279,8 @@ class W10Config:
     n_boot: int = 60
 
     # The count-valued defaults above were tuned on the 2026 rig: 4096 c/motor rev x 69.4:1 to the
-    # focus ring, 17 mm of group travel per ring turn, ~60 nm/count. They come in two families:
+    # focus ring, ~51 mm of group travel per ring turn (Pentax helicoid, 3-start; earlier notes
+    # said ~17 mm = one start's lead), ~180 nm/count. They come in two families:
     #  * LENS TRAVEL -- a distance the glass moves (a sweep step, the budget, the park tolerance,
     #    the back-off beyond the take-up). These scale with counts-per-mm when the lens's pitch
     #    changes.
@@ -292,9 +293,10 @@ class W10Config:
     @classmethod
     def scaled(cls, k: float, **overrides) -> "W10Config":
         """The tuned defaults for a lens whose counts-per-mm is ``k`` times the tuning rig's (k = 1 is the
-        rig as tuned; the 1.5 mm-pitch focus drive of 2026-11-24 is k = 17 / 1.5). Lens-travel fields are
-        multiplied by ``k``; ``start_offset`` scales only beyond the take-up (it is take-up + lens travel);
-        motor-side fields are untouched. ``overrides`` are applied verbatim afterwards."""
+        helicoid as tuned; a 1.5 mm/turn drive is k = 51 / 1.5 -- HANDOFF 62 corrected the helicoid
+        from the earlier one-start "~17 mm"). Lens-travel fields are multiplied by ``k``;
+        ``start_offset`` scales only beyond the take-up (it is take-up + lens travel); motor-side
+        fields are untouched. ``overrides`` are applied verbatim afterwards."""
         k = float(k)
         base = cls()
         vals = {f: getattr(base, f) * k for f in cls.LENS_TRAVEL_FIELDS}

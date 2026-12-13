@@ -79,7 +79,6 @@ TeePrint Host;
 // Select the baud rate to match the target serial device, declare COM-0 to not be a TTL input, but an RS232 port
 #define baudRate 115200
 
-#define HANDLE_ALERTS (1)
 
 #define TrigInterrupt DI6  //Input signal from IP2, "PLX trigger", 3.3V
 #define camTrigPin IO1  //Output to cameras. Comes out both as 3.3V and 24V to two different pins on the camera connector (IN1 and IN2)
@@ -121,7 +120,7 @@ const int ENC_AGREE_TOL = 128;
 // NOT separately controllable -- it IS the motor selection (HB1Select/HB2Select).
 // Consequence: only the SELECTED camera's encoder can be read. Reading another
 // one means throwing the H-bridge onto a different motor, so we never switch just
-// to poll outside the inter-sweep pause (see pollAllEncoders). $ENC is tagged
+// to poll outside the inter-sweep pause (see pollNextEncoder). $ENC is tagged
 // with the camera it came from, and the host keeps one unwrap accumulator each.
 const uint32_t relaySettleMs = 20;   // relay contact bounce before SPI is trustworthy
 int selectedCamera = 1;              // 1..3, mirrors HB1Select/HB2Select
@@ -164,24 +163,22 @@ int m5Index = 0;  //Current position index in the non-blocking mode-5 stepped sw
 
 int inputRes = 6400;  //pulses per rev, as defined in the MSP
 
-float sweepAngleVertical = 60; //SUPPOSED TO BE 60! Total sweep angle, from side to side, for vertical mirror mount - Important note: this is not the motor angle (alpha), this is the angle of the mount itself (theta)
-float m5SweepAngle = 10; //Mode-5 (ground test) total sweep angle (deg), user-adjustable via $W<n>*. Kept separate from sweepAngleVertical so leaving M5 restores the 60 deg flight sweep. A narrow angle + many $P positions = small per-step angle so frames overlap and the host patch-tracker can follow.
-float sweepAngleOblique = 50;  //Total sweep angle, from side to side, for oblique camera motor
+// Nadir (vertical) mount ONLY: total side-to-side beam tilt. Was 60 (±30) with the 300 mm;
+// three 400 mm need ±25 -> 50 (2026-12-13). Oblique motors are unchanged (see sweepAngleOblique).
+// This is theta of the mount, not motor alpha.
+float sweepAngleVertical = 50;
+float m5SweepAngle = 10; //Mode-5 (ground test) total sweep angle (deg), user-adjustable via $W<n>*. Kept separate from sweepAngleVertical so leaving M5 restores the flight sweep. A narrow angle + many $P positions = small per-step angle so frames overlap and the host patch-tracker can follow.
+float sweepAngleOblique = 50;  //Unchanged: total side-to-side for oblique camera motor (±25° mechanical)
 float startAngle1 = -sweepAngleOblique*inputRes/2/360;
 
 bool M0Exists = false;
 bool M1Exists = false;
-bool SweepNeedsToStart = false;
+volatile bool SweepNeedsToStart = false;
 
-// Safe-abort: if a motor keeps faulting through repeated enable-cycle clears
-// (e.g. the oblique drive faults on every move of a fast sweep), bail out of
-// the sweep instead of re-homing/re-faulting forever (which looks like the
-// motor "going bonkers"). ponytail: maxMoveFaults is a heuristic (~5 faulted
-// moves ≈ 1.5-2 s at the observed ~300 ms/fault); raise it if a genuinely
-// marginal-but-recoverable axis trips it, or fix the drive fault at the source.
-int consecutiveMoveFaults = 0;
-const int maxMoveFaults = 5;
-bool sweepAborted = false;  // set by abortToSafeMode() so an in-progress sweep unwinds at once
+// A motion failure is latched until an explicit setMode() successfully homes
+// the configured axes. Navigation triggers cannot resume a faulted scan.
+volatile bool motionArmed = false;  // also read by the navigation-trigger ISR
+volatile bool motionFaultLatched = false;
 
 bool SerialMessageComplete = false;
 String SerialMessage;
@@ -194,16 +191,19 @@ String incomingSerial0Message;
 int mode = 0;  //Modes of operation. 0 = collection on, based on nav points from Topoflight; 1 = Collection ON, continous running; 2 = Slow and steady, for debugging and previwing
 int sweepCount = 0;
 
-int mechDelayFast = 20;
-int picDelayFast = 60;
+int mechDelayFast = 20;  // post-HLFB settle before motionReadyForCapture; 5 ms was racing Continuous
+int picDelayFast = 20;   // was 60: camera + GNSS EXT_EVENT are edge-triggered; 20 ms is enough pulse width
 int mechDelaySlow = 400;
 int picDelaySlow = 300;
 int mechDelayCurr;
 int picDelayCurr;
-int sweepEndDelay = 500;
-int commandDelay = 10;
+int sweepEndDelay = 500; // unused (legacy); left so old sketches/docs that name it still grep
+int commandDelay = 10;   // only applied when a move actually starts (see MoveAbsolutePosition)
 int minTimeBetweenFrames = 209; //The maximum FPS of the Kaya camera system is 4.8
 int picsInPlaceDelay = 250;
+// Cycle budget: 13 frames x 209 ms = 2717 ms is the camera floor. Everything after the last
+// exposure (encoder poll, return-to-start) is fat on top of that. Target cycle ~2.71 s means
+// that fat has to be near zero (HANDOFF 62).
 bool triggerExternal = false;  //M4 lockstep: when true the mode stops self-triggering and
                                //the host fires every frame with "$T*". Set by $X1*/$X0*.
                                //Why: the bench display and the camera are two independent
@@ -374,50 +374,12 @@ void setup() {
 
     calculateMotorAngles ();
 
-    // Enables the motor; homing will begin automatically if enabled
-    EnableAndHome ();
-    Host.print("M0Exists is  ");
-    Host.println(M0Exists);
-    Host.print("M1Exists is  ");
-    Host.println(M1Exists);
-
-	// Check if motor alert occurred during enabling
-	// Clear alert if configured to do so 
-    if (M0Exists) {  
-      if (motor0.StatusReg().bit.AlertsPresent) {
-        Host.println("Motor 0 alert detected.");		
-        PrintAlerts();
-        if(HANDLE_ALERTS){
-          HandleAlerts();
-      } else {
-        Host.println("Enable automatic alert handling by setting HANDLE_ALERTS to 1.");
-        }
-        Host.println("Enabling may not have completed as expected. Proceed with caution.");		
-        Host.println();
-      } else {
-      Host.println("Motor 0 Ready");	
-      }
-    }
-  
-    if (M1Exists) {  
-      if (motor1.StatusReg().bit.AlertsPresent) {
-        Host.println("Motor 1 alert detected.");		
-        PrintAlerts();
-        if(HANDLE_ALERTS){
-          HandleAlerts();
-      } else {
-        Host.println("Enable automatic alert handling by setting HANDLE_ALERTS to 1.");
-        }
-        Host.println("Enabling may not have completed as expected. Proceed with caution.");		
-        Host.println();
-      } else {
-      Host.println("Motor 1 Ready");	
-      }
+    // setMode performs the single startup discovery/homing sequence. Never
+    // announce success after a failed home or re-enable a failed axis here.
+    if (setMode(0)) {
+      Serial0.println("$Homing completed successfully*");
     }
 
-  setMode(0);  //Put the system in mode 0
-
-  Serial0.println("$Homing completed successfully*");
 }
 
 void loop() {
@@ -458,9 +420,11 @@ void loop() {
 
 }
 
- void SweepOnTrig(){
-    SweepNeedsToStart=true;
- }
+void SweepOnTrig() {
+  if (motionArmed && !motionFaultLatched) {
+    SweepNeedsToStart = true;
+  }
+}
 
 // Enqueue a discrete N-pulse burst in direction dir (+1/-1). serviceFocusPulse()
 // plays it (and any already queued ahead of it) to completion, in order. Dropped
@@ -539,7 +503,7 @@ void CheckMessages() {
       Serial0.println("$Done*");
     }
     else if (incomingSerial0Message.startsWith("$Click")){
-      SweepNeedsToStart=true;
+      if (motionArmed && !motionFaultLatched) { SweepNeedsToStart=true; }
     }
     else if (incomingSerial0Message.startsWith("$CollectionON")){
       Host.print("Serial 0 message: "); Host.println(incomingSerial0Message);
@@ -559,7 +523,7 @@ void CheckMessages() {
       Serial0.println("$Done*");
     }
     else if (incomingSerial0Message.startsWith("$Sensor=")){
-      Serial0.println("$Ready*");
+      reportMotionReadiness();
     }
     else if (incomingSerial0Message.startsWith("$AboutToEnter")){
       // Navigator's "line ahead" notice. The Simplex rig parks its mirror on it;
@@ -626,7 +590,7 @@ void handleHostCommand() {
           m5Index = 0;
         }
       }
-      if (incomingSerialMessage.startsWith("$W")){  //Set the mode-5 ground-test sweep angle (deg), e.g. "$W6*". A narrow sweep + many $P positions = small per-step angle so consecutive frames overlap and the host patch-tracker can follow (a wide 60 deg sweep jumps ~1.5 deg/frame and tracking fails). Leaving M5 restores the 60 deg flight sweep.
+      if (incomingSerialMessage.startsWith("$W")){  //Set the mode-5 ground-test sweep angle (deg), e.g. "$W6*". A narrow sweep + many $P positions = small per-step angle so consecutive frames overlap and the host patch-tracker can follow (a wide flight sweep jumps ~1.5 deg/frame and tracking fails). Leaving M5 restores sweepAngleVertical.
         float requested = incomingSerialMessage.substring(2).toFloat();  //toFloat stops at the trailing '*'
         if (requested < 1) { requested = 1; }
         if (requested > 60) { requested = 60; }
@@ -647,7 +611,7 @@ void handleHostCommand() {
       }
       if (incomingSerialMessage.equals("$X1*")){  //M4 lockstep ON: stop self-triggering, wait for $T* per frame
         triggerExternal = true;
-        MoveAbsolutePosition(0, 0);  //TakePicsInPlace re-centred the servos every frame; with it
+        if (!MoveAbsolutePosition(0, 0)) { return; }  //TakePicsInPlace re-centred the servos every frame; with it
                                      //suppressed, centre once here. Servos hold a commanded
                                      //position, so per-trigger re-centring would only add jitter
                                      //to the one thing that now has to be tightly timed.
@@ -712,7 +676,7 @@ void handleHostCommand() {
         setup();
       }
       if (incomingSerialMessage.startsWith("$Click")){
-       SweepNeedsToStart=true;          
+       if (motionArmed && !motionFaultLatched) { SweepNeedsToStart=true; }
       }
                   
     }
@@ -750,7 +714,7 @@ void handleHostCommand() {
     }
     if (incomingSerialMessage.startsWith("?")){  //Send command in Mode 7
       if (mode==3) {
-        SweepNeedsToStart=true;
+        if (motionArmed && !motionFaultLatched) { SweepNeedsToStart=true; }
         Host.println("Line start");
       }      
     }
@@ -879,7 +843,7 @@ int readEncoderRaw() {
 // $Cn*, ALWAYS within 500 ms of the switch, and 0 errors in 576 reads while the
 // selection was left static. So this is a per-switch hazard, not ambient noise.
 // A fixed settle delay long enough to cover it (~500 ms) would add 1.5 s to
-// pollAllEncoders' three-camera sweep, against an inter-sweep pause of ~300 ms;
+// a three-camera poll (~70 ms), against an inter-sweep pause of ~300 ms;
 // requiring agreement costs one extra read (~0.3 ms) when the bus is healthy.
 //
 // During a focus move the two samples are ~0.2 ms apart (4-6 SPI bytes at 500 kHz
@@ -940,160 +904,134 @@ void reportEncoder() {
   Host.println("*");
 }
 
-// Read ALL THREE encoders back to back and report each. Called between sweeps.
-//
-// Why: only the selected camera's encoder is on the bus, so during a line the
-// other two lenses are unobserved. A lens knocked off its parked count by
-// vibration would not surface until that camera was next selected, which could
-// be a whole flight later -- and by then there is no way to tell which frames
-// were shot before the drift and which after. Between sweeps nothing is being
-// triggered, so this is the one window where the bus can be borrowed.
-//
-// INTERLOCK: HB1Select/HB2Select choose which focus MOTOR the H-bridge drives,
-// not merely which encoder is on the bus. Switching them mid-burst would
-// energise a different lens's motor than the pulse was computed for, driving
-// the wrong lens by an amount nothing would record. So a running or queued
-// focus burst skips the poll outright rather than waiting for it -- the next
-// sweep boundary is a few seconds away and drift is not a per-sweep event.
-//
-// Cost is ~3*(relaySettleMs + up to 5 raw reads) plus the restore, i.e. roughly 70-80 ms
-// -- relaySettleMs dominates; a raw read is ~0.3 ms.
-// added to the inter-sweep pause. That lengthens the GPS inter-sweep gap the
-// correlator segments on, which is safe because segmentation triggers on gap >
-// SWEEP_TOW_GAP_MS: a LONGER pause is still unambiguously a sweep boundary.
-void pollAllEncoders() {
+// Between-sweep encoder sample. Only the selected camera's encoder is on the
+// bus (the same relays that pick the focus motor), so reading another lens
+// means throwing the H-bridge onto a different motor. Mid-burst that would
+// drive the wrong lens; a running or queued focus pulse therefore skips the
+// poll. Drift is not a per-sweep event, so we do NOT pay for all three cameras
+// every sweep: one camera per call, round-robin. At 13 frames/sweep that is
+// ~39 frames between samples of any one lens (target was ~50). Cost is one
+// relay settle (~20 ms) instead of three (~70-80 ms) -- the difference is the
+// cycle-time fat that kept Total ~200 ms above Net (HANDOFF 62).
+int encoderPollCam = 1;              // next camera (1..3) to sample between sweeps
+
+void pollNextEncoder() {
   if (focusPhase != FP_IDLE || focusQHead != focusQTail) { return; }
   int restore = selectedCamera;
-  for (int cam = 1; cam <= 3; cam++) {
-    selectCamera(cam);
-    delay(relaySettleMs);   // contacts still bouncing; a read now is meaningless
-    readEncoderRaw();       // throwaway: flush the state machine the switch interrupted
-    int pos = readEncoderPosition();
-    Host.print("$ENC=");
-    Host.print(cam);
-    Host.print(",");
-    Host.print(pos);
-    Host.println("*");
-  }
+  int cam = encoderPollCam;
+  selectCamera(cam);
+  delay(relaySettleMs);
+  readEncoderRaw();
+  int pos = readEncoderPosition();
+  Host.print("$ENC=");
+  Host.print(cam);
+  Host.print(",");
+  Host.print(pos);
+  Host.println("*");
+  encoderPollCam = (cam % 3) + 1;
   // Restore before anything else can act on the selection: the focus +/-
   // buttons drive whatever is selected, so leaving it moved would silently
   // point the operator's next focus command at the wrong lens.
   selectCamera(restore);
-  lastEncoderReport = millis();  // don't re-report what we just read
+  lastEncoderReport = millis();
 }
 
-void EnableAndHome () { 
-  //Cycle enable. This is defined in MSP to trigger a homing sequence
+bool EnableAndHome() {
+  // On first startup discover available axes, retaining single-axis bench use.
+  // Once an axis has homed, require it on every subsequent home: a failed
+  // connected axis must not silently become an "absent" one.
+  const bool discovering = !M0Exists && !M1Exists;
+  const bool want0 = discovering || M0Exists;
+  const bool want1 = discovering || M1Exists;
+  motionArmed = false;
+  SweepNeedsToStart = false;
+  motor0.MoveStopAbrupt();
+  motor1.MoveStopAbrupt();
   motor0.EnableRequest(false);
-  motor1.EnableRequest(false);  
-  delay (30);
-  motor0.EnableRequest(true);
-  motor1.EnableRequest(true);   
-  delay(commandDelay); 
-
+  motor1.EnableRequest(false);
+  delay(30);
+  // Fault clearing and enable cycling are confined to explicit recovery/home.
+  if (want0) { motor0.ClearAlerts(); }
+  if (want1) { motor1.ClearAlerts(); }
+  if (want0) { motor0.EnableRequest(true); }
+  if (want1) { motor1.EnableRequest(true); }
+  const uint32_t homeStarted = millis();
+  delay(commandDelay);
   Host.println("entering homing sequence");
-  startTime = millis(); //Start time for homing sequence timeout
-
-  if ((M0Exists && M1Exists) || (!M1Exists && !M0Exists)) {  //This happens on startup or when both motors are connected
-    while (((motor0.HlfbState() != MotorDriver::HLFB_ASSERTED) || (motor1.HlfbState() != MotorDriver::HLFB_ASSERTED))&&((millis()-startTime)<timeout))  //Wait until both motors have homed, or timeout has passed
-    {
-      continue;
+  bool homed0 = false;
+  bool homed1 = false;
+  while (true) {
+    const bool alert0 = want0 && motor0.StatusReg().bit.AlertsPresent;
+    const bool alert1 = want1 && motor1.StatusReg().bit.AlertsPresent;
+    homed0 = want0 && !alert0 && motor0.HlfbState() == MotorDriver::HLFB_ASSERTED;
+    homed1 = want1 && !alert1 && motor1.HlfbState() == MotorDriver::HLFB_ASSERTED;
+    if ((!want0 || homed0) && (!want1 || homed1)) { break; }
+    if (!discovering && (alert0 || alert1)) {
+      abortToSafeMode("alert during homing");
+      return false;
     }
-    Host.print("  home wait "); Host.print(millis() - startTime); Host.println(" ms");
-    //See which motor has homed, if at all
-    bool m0Homed = (motor0.HlfbState() == MotorDriver::HLFB_ASSERTED);
-    bool m1Homed = (motor1.HlfbState() == MotorDriver::HLFB_ASSERTED);
-    if (m0Homed){
-      M0Exists=true;
-      Host.println("M0 homing success");
-    }
-    if (m1Homed){
-      M1Exists=true;
-      Host.println("M1 homing success");
-    }
-    // A motor that did NOT assert HLFB within the timeout has FAILED to home.
-    // Leaving it enabled lets the ClearPath keep running its homing move -- the
-    // oblique "hunting endlessly / going bonkers". Disable it so the drive
-    // aborts the homing motion and holds still. (Disabling an absent motor is a
-    // harmless no-op.) If exactly ONE motor homed, the other is a real
-    // connected-but-faulted drive, so also flag the host.
-    if (!m0Homed) {
-      motor0.EnableRequest(false);
-      Host.println("M0 homing FAILED - motor disabled to stop homing motion");
-    }
-    if (!m1Homed) {
-      motor1.EnableRequest(false);
-      Host.println("M1 homing FAILED - motor disabled to stop homing motion");
-    }
-    if (m0Homed != m1Homed) {
-      Serial0.println("$Fault*");
-    }
-    if (!m0Homed && !m1Homed) {
-      Host.println("Motor homing failure");
-    }
-    if (M0Exists || M1Exists) {
-      Serial0.println("$Ready*");
-    }
+    if (uint32_t(millis() - homeStarted) >= timeout) { break; }
   }
-
-  if (M0Exists && !M1Exists) {  //This happens if it's known only vertical motor is connected
-    while (((motor0.HlfbState() != MotorDriver::HLFB_ASSERTED))&&((millis()-startTime)<timeout))
-    {
-      continue;
-    }
-    if (motor0.HlfbState() == MotorDriver::HLFB_ASSERTED){
-      Host.println("M0 homing success");
-      Serial0.println("$Ready*");
-      return;
-    }
-    motor0.EnableRequest(false);  // homing failed within timeout -> stop the homing motion
-    Host.println("M0 homing FAILED - motor disabled to stop homing motion");
-    Serial0.println("$Fault*");
+  if (!homed0) { motor0.EnableRequest(false); }
+  if (!homed1) { motor1.EnableRequest(false); }
+  const bool success = discovering ? (homed0 || homed1)
+                                  : ((!want0 || homed0) && (!want1 || homed1));
+  if (!success) {
+    abortToSafeMode("homing failed or timed out");
+    return false;
   }
-  
-  if (M1Exists && !M0Exists) {  //This happens if it's known only oblique motor is connected
-    while (((motor1.HlfbState() != MotorDriver::HLFB_ASSERTED))&&((millis()-startTime)<timeout))
-    {
-      continue;
-    }
-    if (motor1.HlfbState() == MotorDriver::HLFB_ASSERTED){
-      Host.println("M1 homing success");
-      Serial0.println("$Ready*");
-      return;
-    }
-    motor1.EnableRequest(false);  // homing failed within timeout -> stop the homing motion
-    Host.println("M1 homing FAILED - motor disabled to stop homing motion");
-    Serial0.println("$Fault*");
+  if (discovering) {
+    M0Exists = homed0;
+    M1Exists = homed1;
   }
+  // ClearCore's step reference does not follow the drive's internal homing.
+  // Reset it only AFTER the relevant drive has successfully reached home.
+  if (homed0) { motor0.PositionRefSet(0); Host.println("M0 homing success"); }
+  if (homed1) { motor1.PositionRefSet(0); Host.println("M1 homing success"); }
+  motionFaultLatched = false;
+  SweepNeedsToStart = false;
+  motionArmed = true;
+  return true;
 }
 
 void Sweep(){
+  if (!motionArmed || motionFaultLatched) { return; }
   sweepStartTime=millis();
 
   for (i=0; i<Positions; i++){
     int position0 = int(verticalAngles[i]*6400/360);
     int position1 = int(sweepAngleOblique*inputRes*i/(360*(Positions-1))+startAngle1);
-    MoveAbsolutePosition(position0, position1);
-    if (sweepAborted) { sweepAborted = false; return; }  // safe-abort: stop this sweep now
+    if (!MoveAbsolutePosition(position0, position1)) { return; }
     delay(mechDelayCurr);
+    // Busy-wait the FPS floor (same as M5): a plain empty loop left focus pulses
+    // stuck ON for the whole wait whenever a host command arrived mid-sweep.
     while ((millis()-lastFrameTime)<minTimeBetweenFrames){
-
+      serviceFocusPulse();
     }
+    if (!motionReadyForCapture()) { return; }
     digitalWrite(camTrigPin, false); //optocoupler outputs are reversed so it puts the camera trigger signal to high (3.3V)
     digitalWrite(eventPin, false);
     lastFrameTime = millis();
-    delay (picDelayCurr);
+    // Pulse width busy-wait (not delay): same reason as TakePicsInPlace.
+    while ((millis()-lastFrameTime) < (uint32_t)picDelayCurr){
+      serviceFocusPulse();
+    }
     digitalWrite(camTrigPin, true); //optocoupler outputs are reversed so it puts the camera trigger signal to low (0V)
     digitalWrite(eventPin, true);
     }
   calculateSweepTime();
-  Serial0.println("$Done*");  
-  pollAllEncoders();  //all three lenses, while nothing is being triggered
-  MoveAbsolutePosition(verticalAngles[0]*6400/360,startAngle1);
+  Serial0.println("$Done*");
+  // One camera per sweep, round-robin (~39 frames between samples of each lens).
+  pollNextEncoder();
+  // Always return to position 0 with NO capture on the way back. Capture order must
+  // stay 1..Positions then 1 again — a reverse sweep (shooting while returning) is
+  // not acceptable. The next Sweep()'s first exposure is therefore position 1.
+  if (!MoveAbsolutePosition(verticalAngles[0]*6400/360,startAngle1)) { return; }
   Serial0.println("$Ready*");
 }
 
 void SweepStepM5(){
+  if (!motionArmed || motionFaultLatched) { return; }
   //Ground-test mode 5: a NON-BLOCKING stepped sweep. Each call moves the mirrors
   //to exactly one position, settles, and fires one frame, then RETURNS so the
   //main loop can run CheckMessages() and apply any host autofocus +/- pulses
@@ -1107,13 +1045,13 @@ void SweepStepM5(){
   }
   int position0 = int(verticalAngles[m5Index]*6400/360);
   int position1 = int(sweepAngleOblique*inputRes*m5Index/(360*(Positions-1))+startAngle1);
-  MoveAbsolutePosition(position0, position1);
-  if (sweepAborted) { sweepAborted = false; return; }  // safe-abort: stop this stepped sweep now
+  if (!MoveAbsolutePosition(position0, position1)) { return; }
   delay(mechDelayCurr);
   while ((millis()-lastFrameTime)<minTimeBetweenFrames){
     serviceFocusPulse();  // stop a finished focus pulse without waiting for next loop()
     reportEncoder();      // keep the M5 $ENC cadence at encoderReportFastMs (see TakePicsInPlace)
   }
+  if (!motionReadyForCapture()) { return; }
   digitalWrite(camTrigPin, false); //optocoupler outputs are reversed so it puts the camera trigger signal to high (3.3V)
   digitalWrite(eventPin, false);
   lastFrameTime = millis();
@@ -1128,11 +1066,12 @@ void SweepStepM5(){
   if (m5Index >= Positions) {
     m5Index = 0;  //continuous sweep
     calculateSweepTime();
-    pollAllEncoders();  //sweep boundary: same window as the blocking Sweep()
+    pollNextEncoder();  // one camera per wrap; same amortisation as Sweep()
   }
 }
 
 void TakePicsInPlace(){
+  if (!motionReadyForCapture()) { return; }
     //Taking pictures continuosly in mid position.
     //picsInPlaceDelay is the trigger-to-trigger period (ms), gated the same way
     //as the sweep so M4 can run right up to the camera's max FPS
@@ -1143,6 +1082,7 @@ void TakePicsInPlace(){
       reportEncoder();      // this wait IS the M4 loop: without it $ENC is pinned to the
                             // frame period (~209 ms, 4.8/s), not encoderReportFastMs
     }
+    if (!motionReadyForCapture()) { return; }
     digitalWrite(camTrigPin, false); //optocoupler outputs are reversed so it puts the camera trigger signal to high (3.3V)
     lastFrameTime = millis();
     //Busy-wait, not delay(): a plain delay(60) here held a focus pulse that was ON energised
@@ -1155,7 +1095,7 @@ void TakePicsInPlace(){
       reportEncoder();
     }
     digitalWrite(camTrigPin, true); //optocoupler outputs are reversed so it puts the camera trigger signal to low (0V)
-    MoveAbsolutePosition(0, 0);
+    if (!MoveAbsolutePosition(0, 0)) { return; }
 }
 
 void eventClick(){
@@ -1197,6 +1137,7 @@ void testClick(){
       serviceFocusPulse();
       reportEncoder();  // lockstep M4 ($X1*) spends its time here too
     }
+    if (!motionReadyForCapture()) { return; }
     digitalWrite(camTrigPin, false); //optocoupler outputs are reversed so it puts the camera trigger signal to high (3.3V)
     lastFrameTime = millis();
     //Subtraction, not (millis() < end): that form breaks on the ~49-day millis() rollover.
@@ -1207,13 +1148,25 @@ void testClick(){
 }
 
 void stop() {
-  MoveAbsolutePosition(0, 0);
-  Host.println("sending disable");
+  // A normal operator stop still parks at centre. A faulted/disarmed rig must
+  // not issue a recovery move or home implicitly.
+  if (motionArmed && !motionFaultLatched) {
+    if (!MoveAbsolutePosition(0, 0)) { return; }
+  }
+  motionArmed = false;
+  SweepNeedsToStart = false;
+  motor0.MoveStopAbrupt();
+  motor1.MoveStopAbrupt();
   motor0.EnableRequest(false);
   motor1.EnableRequest(false);
-  Host.println("disable sent");
+  digitalWrite(camTrigPin, true);
+  digitalWrite(eventPin, true);
+  focusMotorPin.State(0);
+  focusPhase = FP_IDLE;
+  focusPulsesRemaining = 0;
+  focusQHead = focusQTail = 0;
   mode = 0;
-  i=0;
+  i = 0;
   Host.println("Stopping");
 }
 
@@ -1235,10 +1188,10 @@ void setupMotorsSlow() {
   picDelayCurr = picDelaySlow;
 }
 
- void setMode(int switchToMode) {
+ bool setMode(int switchToMode) {
   SweepNeedsToStart=false;
   stop();
-  EnableAndHome ();
+  if (!EnableAndHome()) { return false; }
   switch (switchToMode) {
     case 0: 
      mode = 0;
@@ -1290,11 +1243,19 @@ void setupMotorsSlow() {
      picsInPlaceDelay = 1000;  //one trigger per second
     break;
   }
+  // M4/M6 may trigger immediately on the next loop; centre before that first
+  // exposure, not only after it. The normal per-frame delays remain unchanged.
+  if ((switchToMode == 4 || switchToMode == 6) && !MoveAbsolutePosition(0, 0)) {
+    return false;
+  }
+  if (!motionReadyForCapture()) { return false; }
+  Serial0.println("$Ready*");
+  return true;
  }
 
  void calculateMotorAngles () {
   Host.println("calculating angles");
-  float span = (mode==5) ? m5SweepAngle : sweepAngleVertical;  //M5 ground test uses its own narrow, tunable sweep; flight sweeps keep the full 60 deg
+  float span = (mode==5) ? m5SweepAngle : sweepAngleVertical;  //M5 ground test uses its own narrow, tunable sweep; flight keeps sweepAngleVertical (±25 -> 50)
   for (i=0; i<Positions; i++){
     theta_deg = (span/2)-i*span/(Positions-1);
     theta = theta_deg * DEG_TO_RAD;
@@ -1328,95 +1289,123 @@ void setupMotorsSlow() {
 
 
 bool MoveAbsolutePosition(int position0, int position1) {
-    // Check if a motor alert is currently preventing motion
-	// Clear alert if configured to do so 
-    if (M0Exists && motor0.StatusReg().bit.AlertsPresent) {
-		Host.println("Motor alert detected.");		
-		PrintAlerts();
-		if(HANDLE_ALERTS){
-			HandleAlerts();
-		} else {
-			Host.println("Enable automatic alert handling by setting HANDLE_ALERTS to 1.");
-		}
-		Host.println("Move canceled.");		
-		Host.println();
-        //return false;
-    }
-    if (M1Exists && motor1.StatusReg().bit.AlertsPresent) {
-		Host.println("Motor alert detected.");		
-		PrintAlerts();
-		if(HANDLE_ALERTS){
-			HandleAlerts();
-		} else {
-			Host.println("Enable automatic alert handling by setting HANDLE_ALERTS to 1.");
-		}
-		Host.println("Move canceled.");		
-		Host.println();
-        //return false;
-    }
+  if (motionFaultLatched) { return false; }
+  if (!motionArmed || (!M0Exists && !M1Exists)) {
+    abortToSafeMode("move requested without homed, enabled axes");
+    return false;
+  }
+  if ((M0Exists && motor0.StatusReg().bit.AlertsPresent) ||
+      (M1Exists && motor1.StatusReg().bit.AlertsPresent)) {
+    abortToSafeMode("alert before move");
+    return false;
+  }
+  // Already at the commanded pose (Continuous wrap: return left us on station 0):
+  // do NOT call Move(). A zero-distance Move() can briefly clear StepsComplete/HLFB;
+  // the old post-Move "already there" fast path then returned true and raced
+  // motionReadyForCapture into SAFE ABORT — Focus (M4) never moves, so it lived.
+  const bool already0 = !M0Exists || (motor0.StepsComplete() &&
+                        motor0.PositionRefCommanded() == position0 &&
+                        motor0.HlfbState() == MotorDriver::HLFB_ASSERTED);
+  const bool already1 = !M1Exists || (motor1.StepsComplete() &&
+                        motor1.PositionRefCommanded() == position1 &&
+                        motor1.HlfbState() == MotorDriver::HLFB_ASSERTED);
+  if (already0 && already1) { return true; }
 
-    // Command the move of absolute distance
-    motor0.Move(position0, MotorDriver::MOVE_TARGET_ABSOLUTE);
-    motor1.Move(position1, MotorDriver::MOVE_TARGET_ABSOLUTE);
-    // Waits for HLFB to assert (signaling the move has successfully completed) for both motors, as long as both exist (if only one exists, then only it)
-    delay(commandDelay);
-    if (M0Exists && !M1Exists){
-        while ( (!motor0.StepsComplete() || motor0.HlfbState() != MotorDriver::HLFB_ASSERTED) && !motor0.StatusReg().bit.AlertsPresent) {       
-          continue;
-      }
+  const uint32_t moveStarted = millis();
+  // ClearCore also returns false for an already-complete, zero-distance move.
+  // Accept that case, but never treat a rejected nonzero move as successful.
+  if (M0Exists && !motor0.Move(position0, MotorDriver::MOVE_TARGET_ABSOLUTE) &&
+      !(motor0.StepsComplete() && motor0.PositionRefCommanded() == position0)) {
+    abortToSafeMode("M0 rejected move");
+    return false;
+  }
+  if (M1Exists && !motor1.Move(position1, MotorDriver::MOVE_TARGET_ABSOLUTE) &&
+      !(motor1.StepsComplete() && motor1.PositionRefCommanded() == position1)) {
+    abortToSafeMode("M1 rejected move");
+    return false;
+  }
+  delay(commandDelay);
+  while (true) {
+    if ((M0Exists && motor0.StatusReg().bit.AlertsPresent) ||
+        (M1Exists && motor1.StatusReg().bit.AlertsPresent)) {
+      abortToSafeMode("alert during move");
+      return false;
     }
-    if (M1Exists && !M0Exists){
-        startTime=millis();
-        while ((!motor1.StepsComplete() || motor1.HlfbState() != MotorDriver::HLFB_ASSERTED) && (millis() - startTime < timeout)) {       
-          continue;
-      }
+    if (uint32_t(millis() - moveStarted) >= timeout) {
+      abortToSafeMode("move timed out");
+      return false;
     }
-    if (M0Exists && M1Exists){
-        while ( ((!motor0.StepsComplete() || motor0.HlfbState() != MotorDriver::HLFB_ASSERTED) && !motor1.StatusReg().bit.AlertsPresent) || ((!motor1.StepsComplete() || motor1.HlfbState() != MotorDriver::HLFB_ASSERTED) && !motor1.StatusReg().bit.AlertsPresent)) {       
-          continue;
-      }
-    }
-	// Check if motor alert occurred during move
-	// Clear alert if configured to do so 
-    if ((M0Exists && motor0.StatusReg().bit.AlertsPresent) || (M1Exists && motor1.StatusReg().bit.AlertsPresent)) {
-		Host.println("Motor alert detected.");		
-		PrintAlerts();
-		if(HANDLE_ALERTS){
-			HandleAlerts();
-		} else {
-			Host.println("Enable automatic fault handling by setting HANDLE_ALERTS to 1.");
-		}
-		Host.println("Motion may not have completed as expected. Proceed with caution.");
-		Host.println();
-		consecutiveMoveFaults++;
-		if (consecutiveMoveFaults >= maxMoveFaults) {
-			abortToSafeMode();
-		}
-		return false;
-    } else {
-		consecutiveMoveFaults = 0;
-		//Host.println("Move Done");
-		return true;
-	}
-
-
+    const bool done0 = !M0Exists || (motor0.StepsComplete() &&
+                          motor0.HlfbState() == MotorDriver::HLFB_ASSERTED);
+    const bool done1 = !M1Exists || (motor1.StepsComplete() &&
+                          motor1.HlfbState() == MotorDriver::HLFB_ASSERTED);
+    if (done0 && done1) { return true; }
+    // In M4/M5 do not leave a focus pulse energized throughout a slow mirror
+    // wait. Do not dispatch host commands recursively from this wait.
+    serviceFocusPulse();
+    reportEncoder();
+  }
 }
 
-void abortToSafeMode() {
-  // A motor kept faulting through repeated enable-cycle clears. Rather than
-  // loop forever re-homing and re-faulting (the "bonkers" oblique behaviour),
-  // disable both motors, drop to mode 0 (which does not sweep on its own), and
-  // report it so the host/operator can investigate the drive or power-cycle.
-  // sweepAborted unwinds any sweep currently in progress (see Sweep/SweepStepM5).
-  Host.println("SAFE ABORT: motor kept faulting; disabling motors, returning to mode 0.");
-  Serial0.println("$Fault*");
+void abortToSafeMode(const char *reason) {
+  // Stop hardware first; diagnostics must not delay the stop. Never cycle
+  // enable here: this rig homes on enable, so that would restart motion.
+  motionFaultLatched = true;
+  motionArmed = false;
+  SweepNeedsToStart = false;
+  digitalWrite(camTrigPin, true);
+  digitalWrite(eventPin, true);
+  motor0.MoveStopAbrupt();
+  motor1.MoveStopAbrupt();
   motor0.EnableRequest(false);
   motor1.EnableRequest(false);
+  focusMotorPin.State(0);
+  focusPhase = FP_IDLE;
+  focusPulsesRemaining = 0;
+  focusQHead = focusQTail = 0;
   mode = 0;
   i = 0;
-  SweepNeedsToStart = false;
-  sweepAborted = true;
-  consecutiveMoveFaults = 0;
+  m5Index = 0;
+  // USB host always gets the machine-readable fault; RS232 gets exactly one
+  // copy, whether or not Host is currently mirroring to that port.
+  Host.println("$Fault*");
+  if (!hostOnSerial0) { Serial0.println("$Fault*"); }
+  Host.print("SAFE ABORT: ");
+  Host.println(reason);
+  Host.println("Motion disabled; select a mode to re-home before resuming.");
+}
+
+static bool axesReadyNow() {
+  if (!motionArmed || motionFaultLatched || (!M0Exists && !M1Exists)) { return false; }
+  if (M0Exists && (motor0.StatusReg().bit.AlertsPresent || !motor0.StepsComplete() ||
+                   motor0.HlfbState() != MotorDriver::HLFB_ASSERTED)) { return false; }
+  if (M1Exists && (motor1.StatusReg().bit.AlertsPresent || !motor1.StepsComplete() ||
+                   motor1.HlfbState() != MotorDriver::HLFB_ASSERTED)) { return false; }
+  return true;
+}
+
+bool motionReadyForCapture() {
+  if (motionFaultLatched) { return false; }
+  // HLFB can dip for a few ms after a just-finished MoveAbsolutePosition; aborting
+  // on the first sample killed Continuous after an otherwise-good sweep (Net≈2717)
+  // while Focus (idle at centre) kept triggering. Retry briefly before SAFE ABORT.
+  const uint32_t t0 = millis();
+  while (true) {
+    if (axesReadyNow()) { return true; }
+    if (uint32_t(millis() - t0) >= 50) { break; }
+    serviceFocusPulse();
+  }
+  abortToSafeMode("axis not ready before camera trigger");
+  return false;
+}
+
+void reportMotionReadiness() {
+  // Status query only — must NOT abort (motionReadyForCapture does).
+  if (!motionArmed || motionFaultLatched || !axesReadyNow()) {
+    Serial0.println("$Fault*");
+  } else {
+    Serial0.println("$Ready*");
+  }
 }
 
 void calculateSweepTime() {
@@ -1434,28 +1423,7 @@ void calculateSweepTime() {
 
  ///**********************SUPPORT FUNCTIONS FROM CLEARCORE*************************//////
 
- void HandleAlerts(){
-	if(M0Exists && motor0.AlertReg().bit.MotorFaulted){
-		// if a motor fault is present, clear it by cycling enable
-		Host.println("Faults present. Cycling enable signal to motor to clear faults.");
-		motor0.EnableRequest(false);
-		Delay_ms(10);
-		motor0.EnableRequest(true);
-	}
- 
- 	if(M1Exists && motor1.AlertReg().bit.MotorFaulted){
-		// if a motor fault is present, clear it by cycling enable
-		Host.println("Faults present. Cycling enable signal to motor to clear faults.");
-		motor1.EnableRequest(false);
-		Delay_ms(10);
-		motor1.EnableRequest(true);
-	}
-	// clear alerts
-	Host.println("Clearing alerts.");
-	motor0.ClearAlerts();
-  Host.println("Clearing alerts.");
-	motor1.ClearAlerts();
- }
+
 
  void PrintAlerts(){
 	// report status of alerts

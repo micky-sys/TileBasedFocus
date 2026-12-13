@@ -30,7 +30,13 @@ TT = np.arange(-6, 6.01, 1.0)    # offsets along the edge that are averaged
 NB = 6                           # orientation bins (30 deg)
 MIN_W, MIN_H = max(max(v) for v in BANDS.values()) + ROI // 2, max(BANDS) + ROI // 2
 MIN_EDGES_FRAME = 300            # sec.52.4: a frame-level w10 is trusted only above this
-CLOUD_MEAN = 22000.0             # sec.52.4: ROI mean above this (16-bit scale) is cloud
+# Cloud gate on the SCORED scale (16-bit = raw14 << 2). The focus-panel histogram is raw
+# 14-bit full-frame (0..16383); convert as hist_DN ≈ med_mean / 4, or %FS ≈ med_mean / 65532.
+# 22000 (≈34 % of 14-bit FS) rejected normal unclipped mid-tone scenes (bench 2026-12-13:
+# hist p50 ~38 % / clip 0 %, ROI med_mean ~27200, 2500 edges — readable, still "cloud").
+# 45000 ≈ 69 % of 14-bit FS: mid histogram passes; near-white sky/cloud still fails. Per-ROI
+# saturation (>0.5 % at 65000) still skips blown ROIs independently.
+CLOUD_MEAN = 45000.0
 
 # ponytail: one pool for the five ROIs. cv2 releases the GIL, the numpy parts mostly do; the
 # ceiling is the GIL on the remaining Python glue, not the pool. Measured on the dev box: ~455
