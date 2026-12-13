@@ -100,20 +100,15 @@ PREVIEW_PLACEHOLDER_LABEL = "Pick a camera's preview radio to display its feed"
 # AF drive strength and its nominal counts per pulse. The SIGN is only a starting guess -- the
 # w10 engine probes the real polarity (and magnitude) at the start of every run, since each lens
 # motor may be wired either way; with a preflight it uses that calibration at AF_STRENGTH.
-# On the helicoid (all three 400 mm, 2026-12-13) S0 is the tuned pace (~24 c/pulse). The 1.5 mm
-# drive on the retired 300 mm needed S2 (~270-660 c/pulse) to match the same glass speed
-# (HANDOFF 61); put AF_STRENGTH back to 2 if that drive returns.
-AF_STRENGTH = 0
-AF_COUNTS_PER_PULSE = -24.0
-# Focus-drive pitch relative to the rig the w10 AF constants were tuned on (HANDOFF 59, 62).
-# Motor -> 45:1 -> 70T/108T is unchanged (284k counts per focus-ring turn). The Pentax helicoid
-# is a **3-start** thread: earlier notes called it "~17 mm/turn" but that was one start's lead,
-# so the group actually moves ~51 mm per ring turn (~180 nm/count). The AF count defaults were
-# tuned empirically on that helicoid, so ``LENS_COUNT_SCALE = 1.0`` is correct for any camera
-# still on it (the three 400 mm plan). A 1.5 mm/turn drive is ``51.0 / 1.5`` (not 17/1.5 -- that
-# under-scaled the glass distances by 3x). Wrong either way drives into the stops or never
-# leaves one depth.
-LENS_COUNT_SCALE = 1.0
+# 1.5 mm drive (2026-12-13): S0 is ~13 c/pulse = tiny glass step; S2 (~270 c/pulse) matches the
+# helicoid-tuned glass speed (HANDOFF 61). Helicoid-only cameras use S0 / -24 instead.
+AF_STRENGTH = 2
+AF_COUNTS_PER_PULSE = -270.0
+# Focus-drive pitch relative to the helicoid the w10 AF constants were tuned on (HANDOFF 59, 62).
+# Motor -> 45:1 -> 70T/108T is unchanged (284k counts per focus-ring turn). The helicoid is a
+# **3-start** thread (~51 mm/turn, not the one-start "~17 mm"); a 1.5 mm/turn drive is therefore
+# ``51.0 / 1.5`` (=34), not ``17/1.5`` (that under-scaled glass by 3x). Helicoid cameras: 1.0.
+LENS_COUNT_SCALE = 51.0 / 1.5
 
 _COM_PANEL_STYLE_CONNECTED = (
     "QGroupBox { border: 1px solid #4a4a4a; border-radius: 4px; margin-top: 8px; "

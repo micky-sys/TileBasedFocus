@@ -20,10 +20,11 @@ reverse-sweep capture — order stays 1…13, return dark, then 1); `mechDelayFa
 `picDelayFast` 60→20; zero-distance `MoveAbsolutePosition` skips the 10 ms `commandDelay`.
 Camera floor is still **13 × 209 ms = 2717 ms** — expected continuous M1 Total ≈ **~2.84 s**
 once flashed (was ~2.96–3.06; return ~100 ms still in Total). Helicoid is a **3-start**
-thread (~51 mm/turn, not ~17): `LENS_COUNT_SCALE = 1.0` and AF at S0 for the three 400 mm;
-a 1.5 mm drive would be `51/1.5` (the §59/§61 `17/1.5` under-scaled glass by 3×).
-**Firmware not yet flashed.** Previous (2026-12-09) — **1.5 mm drive on the 300 mm:
-astigmatic by ≥0.9 mm; AF re-paced to S2** (§61). Previous (2026-11-26) — **Camera exposure
+thread (~51 mm/turn, not ~17). **Live now: 1.5 mm drive** → `LENS_COUNT_SCALE = 51/1.5`
+(=34), `AF_STRENGTH = 2`, `AF_COUNTS_PER_PULSE = -270` (helicoid cameras would be 1.0 / S0 /
+−24). Continuous M1 measured Total≈2.76 s / Net≈2.56 s after the wrap abort fix. Previous
+(2026-12-09) — **1.5 mm drive on the 300 mm: astigmatic by ≥0.9 mm; AF re-paced to S2**
+(§61). Previous (2026-11-26) — **Camera exposure
 windows are now in the vibration hub's recording** (§60). Camera 2439007 pin 7 (OUT1, `Line2`, `LineFormat=TTL`) carries `ExposureActive`, set by
 `configure()` in `kyfg_backend.py`; the Teensy 4.1 hub (DualCsvLogger **2.3**) timestamps both
 edges on GPIO35 and writes `# STROBE cam=1 level=0 mcu_us=… width_us=…` rows on the same 64-bit
