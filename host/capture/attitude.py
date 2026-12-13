@@ -6,7 +6,7 @@ Heading: degrees from North, positive clockwise (toward East).
 Mirror schedules (``frame_in_sweep`` 1..13, linear spacing):
   Oblique (2439006 tail, 2439007 nose): mirror mechanical -25..+25 deg;
   line-of-sight azimuth offset = 2 * mirror (beam sweep -50..+50 deg about Z).
-  Vertical (2439008): beam tilt -30..+30 deg about X (no doubling).
+  Vertical (2439008): beam tilt -25..+25 deg about X (no doubling; was ±30 with the 300 mm).
 
 Sign constants below are calibration hooks; flip if a test capture disagrees.
 
@@ -43,8 +43,8 @@ VERTICAL_TILT_SIGN = 1.0
 _OBLIQUE_CONE_DEG = 45.0
 _OBLIQUE_MIRROR_MIN_DEG = -25.0
 _OBLIQUE_MIRROR_MAX_DEG = 25.0
-_VERTICAL_TILT_MIN_DEG = -30.0
-_VERTICAL_TILT_MAX_DEG = 30.0
+_VERTICAL_TILT_MIN_DEG = -25.0
+_VERTICAL_TILT_MAX_DEG = 25.0
 
 _KNOWN_SERIALS = frozenset(
     {SERIAL_TAIL_OBLIQUE, SERIAL_NOSE_OBLIQUE, SERIAL_VERTICAL}

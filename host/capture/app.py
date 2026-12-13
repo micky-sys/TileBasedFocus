@@ -97,21 +97,22 @@ log = logging.getLogger(__name__)
 
 PREVIEW_PLACEHOLDER_LABEL = "Pick a camera's preview radio to display its feed"
 
-# Calibrated on-rig (HANDOFF 23.6): str0 moves ~24 encoder counts per 3 ms pulse. The
-# SIGN is only a starting guess -- the w10 engine probes the real polarity (and
-# magnitude) at the start of every run, since each lens motor may be wired either way.
+# AF drive strength and its nominal counts per pulse. The SIGN is only a starting guess -- the
+# w10 engine probes the real polarity (and magnitude) at the start of every run, since each lens
+# motor may be wired either way; with a preflight it uses that calibration at AF_STRENGTH.
+# On the helicoid (all three 400 mm, 2026-12-13) S0 is the tuned pace (~24 c/pulse). The 1.5 mm
+# drive on the retired 300 mm needed S2 (~270-660 c/pulse) to match the same glass speed
+# (HANDOFF 61); put AF_STRENGTH back to 2 if that drive returns.
+AF_STRENGTH = 0
 AF_COUNTS_PER_PULSE = -24.0
-# Focus-drive pitch relative to the rig the w10 AF constants were tuned on (HANDOFF 59). The motor
-# -> 45:1 -> 70T/108T chain is unchanged (284k counts per focus-ring turn), but the ring now moves
-# the group 1.5 mm per turn instead of the Pentax helicoid's ~17 mm, so every lens-travel distance
-# in counts is 17 / 1.5 ~= 11.3x what it was (60 nm -> 5.3 nm per count; depth of focus +-300 c ->
-# +-3400 c). ``W10Config.scaled`` applies it to the lens-travel fields only. Edit here if the pitch
-# or the gearing changes again; 1.0 is the tuned rig.
-#
-# MUST MATCH THE LENS ON THE RIG. 1.0 while the original helicoid is installed; set to 17.0 / 1.5
-# the day the 1.5 mm drive goes in. The wrong value either way drives the lens into its stops
-# (scaled config on the helicoid: 1.6 mm back-off, 4.7 mm sweep) or never leaves one depth
-# (unscaled config on the 1.5 mm drive: 7000 c budget = 37 um).
+# Focus-drive pitch relative to the rig the w10 AF constants were tuned on (HANDOFF 59, 62).
+# Motor -> 45:1 -> 70T/108T is unchanged (284k counts per focus-ring turn). The Pentax helicoid
+# is a **3-start** thread: earlier notes called it "~17 mm/turn" but that was one start's lead,
+# so the group actually moves ~51 mm per ring turn (~180 nm/count). The AF count defaults were
+# tuned empirically on that helicoid, so ``LENS_COUNT_SCALE = 1.0`` is correct for any camera
+# still on it (the three 400 mm plan). A 1.5 mm/turn drive is ``51.0 / 1.5`` (not 17/1.5 -- that
+# under-scaled the glass distances by 3x). Wrong either way drives into the stops or never
+# leaves one depth.
 LENS_COUNT_SCALE = 1.0
 
 _COM_PANEL_STYLE_CONNECTED = (
@@ -2589,6 +2590,10 @@ class MainWindow(QMainWindow):
             self._modes,
             counts_per_pulse=AF_COUNTS_PER_PULSE,
             config=W10Config.scaled(LENS_COUNT_SCALE),
+            strength=AF_STRENGTH,
+            # The legs walked 100 c per burst on the tuned rig (one sweep step); the same glass
+            # distance here. HANDOFF 59.4 D: check the first run's CSV for 4096 c folds.
+            max_counts_per_burst=100.0 * LENS_COUNT_SCALE,
             pin_rois_cb=self._af_pin_rois,
             select_camera_cb=self._on_focus_panel_camera_chosen,
             parent=self,
@@ -4098,8 +4103,11 @@ class MainWindow(QMainWindow):
             self._focus_panel.focus_scatter_clear()  # score-vs-encoder starts anew per run
         else:
             # Run finished (or aborted): drop back to preview-only emission and
-            # release the pinned ROIs.
+            # release the pinned ROIs. The PCB is still at AF_STRENGTH; put it back on the
+            # panel's radio so a manual click sends the pulses its spinbox cap was sized for.
             self._af_enable_full_res(False)
+            if self._serial.connected:
+                self._focus_panel.resend_strength()
 
     def _active_pipeline(self) -> Optional[CameraPipeline]:
         """Return the pipeline whose preview radio is currently on, if any.

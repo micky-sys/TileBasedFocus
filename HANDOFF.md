@@ -13,8 +13,18 @@
 >   Anything keyed on the mode label rather than on what the scene does is WRONG (M4 in
 >   flight is moving).
 
-_Last updated: 2026-11-26 — **Camera exposure windows are now in the vibration hub's recording**
-(§60). Camera 2439007 pin 7 (OUT1, `Line2`, `LineFormat=TTL`) carries `ExposureActive`, set by
+_Last updated: 2026-12-13 — **Three 400 mm plan: nadir ±25°, sweep fat trimmed toward 2.71 s;
+helicoid pitch ×3** (§62). `sweepAngleVertical` 60→50; encoder poll is one camera/sweep
+(round-robin, ~39 frames between samples of each lens); **post-sweep return kept** (no
+reverse-sweep capture — order stays 1…13, return dark, then 1); `mechDelayFast` 20→5,
+`picDelayFast` 60→20; zero-distance `MoveAbsolutePosition` skips the 10 ms `commandDelay`.
+Camera floor is still **13 × 209 ms = 2717 ms** — expected continuous M1 Total ≈ **~2.84 s**
+once flashed (was ~2.96–3.06; return ~100 ms still in Total). Helicoid is a **3-start**
+thread (~51 mm/turn, not ~17): `LENS_COUNT_SCALE = 1.0` and AF at S0 for the three 400 mm;
+a 1.5 mm drive would be `51/1.5` (the §59/§61 `17/1.5` under-scaled glass by 3×).
+**Firmware not yet flashed.** Previous (2026-12-09) — **1.5 mm drive on the 300 mm:
+astigmatic by ≥0.9 mm; AF re-paced to S2** (§61). Previous (2026-11-26) — **Camera exposure
+windows are now in the vibration hub's recording** (§60). Camera 2439007 pin 7 (OUT1, `Line2`, `LineFormat=TTL`) carries `ExposureActive`, set by
 `configure()` in `kyfg_backend.py`; the Teensy 4.1 hub (DualCsvLogger **2.3**) timestamps both
 edges on GPIO35 and writes `# STROBE cam=1 level=0 mcu_us=… width_us=…` rows on the same 64-bit
 clock as the FSYNC anchors. Bench: **118 exposures, width 250/262/295 µs (min/median/max) for
@@ -7687,9 +7697,14 @@ native tests were skipped (host-side pytest passes: decoder 8, Monitor 20, Fligh
   `# STROBE cam=1 level=0 mcu_us=<t> edge=<n> width_us=<w>` on the falling edge (`width_us` =
   exposure-active high time). `STATUS` adds `STROBE_STATUS cam=1 edges= pulses= last_width_us=
   level= dropped=`; the `# END` footer adds `strobe_edges_cam1 strobe_pulses_cam1 strobe_dropped`.
-  VibrationMonitor stores `#` lines it does not know as comments (≤200) and `synchronization.py`
-  only parses `# FSYNC`, so the new rows are harmless to the existing app; nothing *displays* them
-  yet.
+  VibrationMonitor (2026-11-30) parses the `level=0 … width_us=` rows in `data.py`
+  (`LogData.exposures[cam]`, int64 `(n, 2)` `[start_us, end_us]`; malformed rows counted, never
+  fatal) and `app.py` draws every window as a translucent `ExposureBands` item on all seven graphs
+  (one `GraphicsObject` per plot painting the visible rectangles; `ignoreBounds=True` so auto-range
+  stays on the samples) plus a `CAM1 exposures • n windows • width • rise-to-rise` summary line. The
+  strobe `mcu_us` and the sample times share the 64-bit MCU clock, so the plot's existing
+  `origin` shift is the whole alignment — no fit. Checks: `tests/test_monitor.py`
+  (`test_strobe_rows_become_exposure_windows`) and `tests/ui_test.py`.
 - **Missing sensor tolerated.** J3 failed `WHO_AM_I` all day (only J1 is populated on this bench)
   and 2.2 refused to record. `startImu()` now marks a connector that fails WHO_AM_I as absent
   (`sensorPresent[]`), skips it in `collect()` and in the FSYNC pulse/expectation, writes
@@ -7774,3 +7789,372 @@ log over USB, waits for `ACK_LOG <bytes> <crc>` — reuse `VibrationMonitor/tran
 hub `STOP` + `DUMP` after ~20 s; grep the saved CSV for `# STROBE cam=1 level=0` and read
 `width_us`. Never force-kill the app (rule file); the hub tolerates anything.
 
+#### 60.7 Hub 2.4: numbered logs, nothing erased without asking (2026-11-30)
+
+Through 2.3 every boot and every `NEW` exported `/log.csv`, waited for the app's ACK, then
+**purged the whole card** — one recording on the card at a time, and no USB host meant no
+recording at all. 2.4 (flashed 2026-11-30, `DualCsvLogger.ino` + `LoggerCore.h`
+`logNumber`/`nextLogNumber`):
+
+- Boot: mount, create `/log<N>.csv` with N = highest present + 1 (`log0.csv` on an empty card,
+  gaps never reused, `O_EXCL`), record. No wait for USB — **power-up is recording**. `RESET`
+  therefore just starts the next number.
+- `NEW` = close + next number. `DUMP` = export the highest-numbered log; `DUMP <N>` any log.
+  `LIST` = `LOG log<N>.csv bytes=…` per file + `LOG_LIST_END count= latest=`. The 2.3
+  `/log.csv` is invisible to `LIST`/`DUMP` but still on the card until erased.
+- `ERASE` is the only delete (whole card, via the existing `csvlog::purge`); it stops first and
+  stays stopped (`ERASED; SD empty; NEW starts log0.csv`). `csvlog::prepare`/`BootResult` are
+  no longer used by the sketch (left in the header for the native tests).
+- App: the **New recording** note no longer promises a download; new **Erase SD card…** button
+  (`confirm_erase`) opens a `QMessageBox` with Cancel as default and a "Erase everything"
+  destructive button, and sends `ERASE` only when that one was clicked (Escape/X/Cancel send
+  nothing — `ui_test.py` covers all three). `ERASE` was added to `SerialSession.command`'s
+  allow-list. State label shows the file name (`Recording on SD · log1.csv`).
+- Bench: boot → `log0.csv`; `NEW` → `FILE_CLOSED log0.csv … RECORDING log1.csv`; `LIST` showed
+  both with sizes; `DUMP x` / `DUMP -3` → usage error. `ERASE` was **not** exercised on the card
+  with data; the purge path is the unchanged 2.3 code.
+- Native test for the numbering is in `tests/dual_csv_test.cpp` — only syntax-checked with
+  the ARM g++ (no host compiler on this machine), not run.
+
+#### 60.8 Hub 2.5: strobe-gated recording (2026-11-30)
+
+Why: a continuous run writes ~2.7 MB/s; on a flight the transit legs between lines have no
+exposures and would bury (and slow the download of) the data that matters. Gated mode keeps only
+`pre_ms` before each strobe to `post_ms` after the last one.
+
+- **Firmware** (`GATE <pre> <post>` / `GATE OFF`, EEPROM-persisted, applied at the next
+  `NEW`/power-up). No new buffer: the 8192-entry sample ring *is* the pre-window. Idle = don't
+  drain it to SD, trim it to `pre_ms × 16 × sensors` records (2048 headroom for SD stalls → max
+  ≈190 ms pre with two sensors, ≈380 ms with one; header `# GATE … effective_pre_ms=`). The
+  sync-event ring is trimmed to 112 entries (≥560 ms) so every retained FSYNC-marked sample
+  still has its `# FSYNC` edge row. First strobe edge → `# GAP segment= idle_ms= dropped_records=`
+  row, `gateActive`, normal drain; `post_ms` after the last edge → idle again. `STOP` while idle
+  discards the held pre-window (unless a strobe arrived since the last loop). `STATUS` gains
+  `GATE_STATUS`, the END footer `gate_segments= gate_dropped_records=`.
+- **Monitor**. `# GAP` is an intentional boundary: `scan_sync` splits the batch and calls
+  `TimeMap.gap()` (previous/pending reset; the next resolved anchor id is a *segment first*).
+  `finish()` allows id jumps only onto segment firsts and skips the 9–30 ms interval plausibility
+  across them; `times()` returns NaN for samples that fall between the last anchor before a gap
+  and the first after it (the pre-window ahead of a segment's first anchor — ≤10 ms — is excluded
+  rather than interpolated across minutes of drift). `data.py` resets `previous_sequence` per
+  segment, inserts one NaN point so `connect="finite"` leaves the gap open, and reports
+  `duration_us`/`rate` over covered time only (a 2-segment run no longer shows 8 kHz). UI: a
+  checkbox + pre/post spin boxes + **Apply to hub** send `GATE …`; `GATE_CONFIG`/`GATE_STATUS`
+  lines mirror the hub's setting into the controls and a label ("waiting for strobes" /
+  "writing"). `SerialSession.command` validates with a regex now (`COMMAND`).
+- Tests: `test_sync.py::test_gated_log_with_gap_markers_stays_synchronized` builds a gated file
+  from the drift/phase fixture (interleaved sensors, two windows) and checks sync validity,
+  sample-time accuracy < 2 µs, no interpolation across the hole, zero sequence errors, honest
+  rate, and that the *same rows without `# GAP`* are still rejected. `ui_test.py` covers the
+  controls. Continuous files load unchanged (Nov 26 recording: 16,136 Hz, 24.64 s, 0 breaks).
+- Overview-mode caveat: with min/max bins the NaN break can land inside a bin and vanish, so a
+  zoomed-out gated log may show a straight line across a gap; the `# GAP` segments and the strobe
+  bands tell the truth, the detail view (stride 1) breaks the line properly.
+
+#### 60.12 Auto-resume after power loss (2026-12-02; compiled, NOT yet flashed)
+
+Flight plan is USB-only (power + commands + GPS over one cable; download after landing),
+so a laptop port suspend or aircraft-power glitch reboots the hub, and since 3.2 a reboot
+idles. `RESUME ON|OFF`: `GateConfig.pad` became `resume` (same EEPROM struct/magic, old
+configs read as OFF); an *armed* byte at `RESUME_EEPROM_ADDR` (=12) is written 1 in
+`newRecording()` before the service timer starts (EEPROM writes stall interrupts) and 0 at
+the top of `finish()`, so every intended end and every fault disarms. Boot: `resume && armed`
+→ `RESUME: …` banner + `newRecording()` with a `# RESUMED after reset …` row; else the 3.2
+IDLE path. `GATE_STATUS` gained `resume= resumed=`; `RESUME_CONFIG enabled= armed=` replies.
+Monitor: checkbox "Resume by itself after a power loss" → `RESUME ON/OFF`, mirrored from
+`GATE_STATUS resume=` / `RESUME_CONFIG`; `RESUME:` banner → state label. ui_test covers it.
+**Flash is pending**: the operator started the flight-length duration run at 10:27 and a
+flash reboots the hub. Verify after flashing: `RESUME ON`, `NEW`, pull USB, replug → hub
+should come up `RECORDING log<N+1>.csv` with the `# RESUMED` row; then `STOP`, power cycle →
+IDLE. Correction (10:50): the Monitor **already** auto-reconnects — `want_connection` survives
+`session_finished`, `try_reconnect` (2 s timer) re-finds the hub by USB serial number (new COM
+number is fine), the new session sends HELP+STATUS, `forward_to_hub` reads `self.session` per
+sentence so the GPS feed resumes on its own. ui_test now pins that path. Also fixed: the
+`COMMAND` allow-list in `connection.py` lacked `RESUME ON|OFF` (the checkbox would have raised
+`ValueError` on a real session; the UI stub does not validate) — `test_connection` now sends
+every string the UI can produce.
+
+#### 60.11 Hub 3.2: idle at power-up (2026-12-01)
+
+Operator: "only record when I ask it to, not on startup." Since 2.4 the boot created and
+started the next `/log<N>.csv`; now `setup()` only mounts the SD, scans for the latest log,
+says `IDLE; SD mounted, latest log on card: logN.csv; NEW starts logN+1.csv` and emits one
+`STATUS`. `state=IDLE` is the fourth state (`RECORDING`/`STOPPED`/`BOOT_ERROR`). `NEW` is
+unchanged; the gate still applies from the next `NEW`. Monitor: on connect it sends `HELP`
+then `STATUS` (previously `HELP` only) so a hub that booted before the app connected shows
+"Idle · not recording · press New recording to start" instead of a stale label; both the
+`IDLE;` banner and `state=IDLE` set it. FLASH 84468, **flashed 13:30**, boot `STATUS` =
+`state=IDLE samples=0`; 28 unit + ui_test pass; Monitor relaunched on the new code.
+
+**Same afternoon — "gated run shows 2 exposures instead of 52".** Not the gate: both gated
+files end `# END reason=RAM_QUEUE_FULL` 0.3 s after the first strobe (`queue_peak=8181`),
+and the "fine" continuous run had `SENSOR_ABSENT id=1/3` (two sensors). The one four-sensor
+continuous run (11:32) had also died with `RAM_QUEUE_FULL` at 2 s — §60.9's "bench result"
+missed that. Four sensors at 64.8 k rows/s had never been sustained: `service_max_us=190`
+of the 250 µs tick was byte-by-byte `SPI.transfer(0)` for the 256-byte FIFO burst, leaving
+the main loop ~25% CPU for formatting + SD. Fixes (3.2, flashed 13:55):
+- `readRegs` uses block `bus.transfer(buf,n)` → `service_max_us` 163; 31 s four-sensor
+  continuous run: 2.02 M samples, `queue_peak=963`, `sd_write_max_us=11267`, no fault.
+- Gated pre-window cap `QUEUE_SIZE-2048` → `QUEUE_SIZE/2` (four sensors: 64 ms effective,
+  two: 128 ms) so a segment opens with 64 ms of headroom for the SD stalls measured today.
+- `startImu()` does one `getReg(0x75)` on every slot before configuring any: the first
+  `NEW` after each power-up had lost J1/J3 whenever J2/J4 were connected (a never-selected
+  ICM still acts as an I2C slave on the shared bus until its own first CS-low access;
+  later runs passed because `INTF_CONFIG0=0x33` disables I2C). Verified: first NEW after
+  flash → `4 of 4 sensors`.
+- Still to verify: a gated four-sensor run with real strobes (the drain margin after the
+  pre-window burst is estimated ~12 k rows/s; if `RAM_QUEUE_FULL` recurs the next rungs are
+  `SPI_HZ` 24 MHz, then DMA SPI via `SPI.transfer(tx,rx,n,EventResponder)`). The Monitor's
+  only hint was the orange summary line `End: RAM_QUEUE_FULL`; worth a louder banner.
+
+#### 60.10 Hub 3.1 + Monitor GPS feed; FlightBridge removed (2026-12-01)
+
+Why: the vibration record needs a position per exposure for later matching with the imagery.
+The hub's RS-232 connector (MAX3232 → Teensy `Serial1`, pins 0/1) was FlightBridge's channel;
+FlightBridge itself (Tk app, `@XP` command protocol for the old VibrationLogger, SPI cable
+test UI) is dead weight now that the Monitor controls the hub over USB, so it was **deleted**
+(`git rm -r "Vibration testing/FlightBridge"`) and only its GPS pipeline survived, ported into
+the Monitor.
+
+- **Firmware 3.1** (compiled, FLASH 84404; flash still pending). `input()` routes any
+  `$…` line to `gpsSentence()`; other lines on either port stay commands. Checksum-valid
+  `RMC`/`GGA` are kept verbatim in `GpsState` with `extendUs(micros())` arrival stamps.
+  `saveStrobeEdges()` writes `# GPS cam= edge= strobe_mcu_us= rmc_mcu_us= gga_mcu_us= rmc=…
+  gga=…` right after each rising-edge `# STROBE` row (after the STROBE line, so order is
+  stable). `STATUS` gains `GPS_STATUS`. `InputLine` buffer 48→96 (NMEA ≤ 82), `Serial1`
+  gets a 1 KB `addMemoryForRead` so 13 ms SD stalls don't drop sentences. Header legend
+  documents the row. `strobe_mcu_us` equals the exposure start that the Monitor derives
+  from the falling-edge width (ext−prev is invariant between ticks), so fixes join
+  exposures by exact equality.
+- **Monitor**: `gps_bridge.py` (`GpsBridge`: reader thread → bounded queue per output →
+  writer threads; hub gets only checksum-valid sentences + CRLF, optional navigation port
+  gets raw bytes; a stalled output faults alone). Sidebar **GPS FEED** section (receiver /
+  hub RS-232 / navigation-out port+baud combos, Start/Stop, live label; ports and bauds in
+  QSettings `gps/*`). Sidebar now sits in a QScrollArea. `data.py::parse_gps` decodes RMC
+  (lat/lon/UTC/date/speed/valid) and GGA (alt/quality/sats), with per-sentence age at the
+  strobe; `LogData.gps`, `gps_malformed`. Summary line "GPS • n of m strobes with a fix •
+  first → last • alt • UTC • median fix age". **Export GPS per strobe (CSV)** →
+  `<log>_gps.csv` with exposure width joined in.
+- Tests: `test_monitor.py::test_gps_rows_become_fixes_per_strobe`, new
+  `tests/test_gps_bridge.py` (checksum/framer, clean-vs-raw outputs, nav fault isolation,
+  duplicate ports), ui_test GPS summary + export. 27 unit + UI pass.
+- **Link selector (same day)**. Operator wants one cable in flight. RS-232 cannot carry a
+  download (MAX3232 + PL2303 ≈ 10 kB/s vs hundreds of MB), but everything else is the same
+  protocol on `Serial1`, so the Monitor's DEVICE section now has **RS-232 link (default)** /
+  **USB link**; port remembered per link (`port/rs232`, `port/usb`), `Stop & download` disabled
+  off-USB with a tooltip, connection label says so. The GPS feed lost its own "hub port": valid
+  sentences go through `SerialSession.forward()` (bounded drop-oldest queue, drained by the
+  same writer loop as commands, whole lines only, paused during a download) over whichever
+  link is connected; `GpsBridge(gps, sink, nav)` takes a callable. Firmware needs nothing:
+  `input()` already routes `$` lines on both ports and `waitLogAck` ignores non-matching lines.
+- **3.1 flashed 2026-12-01 12:15**, `HELP`/`GPS_STATUS` verified. com0com 3.0.0.0 (signed
+  CyberCircuits build, SHA-256 `6E5D4359…0BB0E1`) installed; pair **COM14 ↔ COM51** in the
+  Ports class (`EmuBR` on 14, `EmuOverrun` on 51; the COM50 rename hit a transient ComDB
+  access-denied, COM14 kept). `VibrationMonitor/tools/nmea_sim.py --port COM14` flies
+  Herzliya ↔ Holon at 130 kn, 1 Hz RMC+GGA. Hub RS-232 adapter = COM12 (Prolific).
+- **Not yet done**: end-to-end with the simulator: Monitor on RS-232 (COM12) + GPS feed from
+  COM51 → `GPS_STATUS sentences` climbing, then a strobed run → `# GPS` rows and the export.
+  Known limits: fix age is arrival-based (receiver+PC latency unknown, typically 50–300 ms →
+  a few metres at survey speed); a PPS input to the hub would be the upgrade if that matters.
+  `rmc_mcu_us` is sampled when the strobe row is *written* (main loop, ≤ a few ms after the
+  edge), not at the edge itself.
+
+#### 60.9 Hub 3.0: four sensors (2026-11-30; flashed and J1+J3 baseline verified 2026-12-01)
+
+Sketch generalised from the two `[2]` slots to `SENSORS=4` table-driven slots per the hub spec
+(`CS={10,9,38,37}`, `INT1={2,3,23,22}`, `FSYNC={6,7,21,32}`, IDs 1..4, buses SPI0,SPI0,SPI1,SPI1).
+Absent connectors still fall out via WHO_AM_I → `# SENSOR_ABSENT`, so the existing J1+J3 bench
+behaves as before except: `collect()` now round-robins over *present* sensors (two sensors are
+still serviced every 500 µs, four every 1 ms → 16 packets/read, FIFO burst cap raised 24→32);
+`SPI_HZ` 8→16 MHz (fault renamed `IDENTITY_AT_SPEED`; first thing to lower if a cable misbehaves);
+`syncEvents` ring 128→256 with the gate trim at `SYNC_QUEUE-16`; loop drain budget 128→256
+records/pass; `TIMING` gains `service_overruns` (service > 250 µs tick) and `present`;
+`SENSOR_STATUS` now carries `present`, `fsync_received/pending`, `int1_edges` and `SYNC_STATUS` is
+just `sent=`; header `sensors=1,2,3,4; spi_hz=…; service_us=…; pins_J1_J2_J3_J4=`. RAM2 has
+~100 KB free, `records` stays 8192 (128 ms at 64 krec/s; gate pre max 96 ms with four).
+Monitor: only the sidebar hint changed (colours 1–4 and the parsers were already generic);
+22 unit tests + ui_test pass. FLASH 83508.
+
+**Bench result 2026-12-01**: J1+J3 after flash: `present=2`, 16.1 kHz each, `service_max_us=105`
+(was ~170 at 8 MHz), `service_overruns=0`, FSYNC sent=received, no faults. Then the operator
+attached J2/J4: `vibration_20261201_113224_772646_697387.csv` has all four at 16,140–16,238 Hz,
+1 segment, and at rest every sensor's accel vector is 1.000 g ±3 mg (gravity, orientation per
+sensor), gyro bias < 0.6 °/s. A 30–60 s sustained four-sensor STATUS check (overruns,
+queue_peak, sd_write_max_us) is still worth doing.
+
+**Bench plan for 3.0**: (1) flash with COM9 free (Monitor disconnected); (2) with the current
+J1+J3 only: confirm `present=2`, `SENSOR_ABSENT id=2/4`, 16.1 kHz each, `service_overruns=0`,
+`service_max_us` ≈ previous (~170 µs) — this proves the refactor didn't move anything; (3) add
+J2/J4: watch `service_max_us` (must stay < 250 µs; 16 packets at 16 MHz is ~170 µs + overhead),
+`service_overruns`, `gap_max_us`, `queue_peak` (SD write stalls now cost 4× the records),
+`sd_write_max_us`, and FSYNC `pending` per sensor; (4) a gated run with four sensors; (5) a
+continuous 60 s run and check the Monitor's per-sensor rate/sequence breaks. If
+`service_overruns` climbs with four sensors, the fallbacks in order: 24 MHz SPI (chip max),
+move the FIFO read to DMA, or drop ODR to 8 kHz.
+
+
+## 61. 1.5 mm drive on the 300 mm: first look, AF re-paced to S2, held-key focus (2026-12-08 .. 12-09)
+
+Bench: ClearCore COM26, one camera **2439008 (300 mm, PCB slot 3)** with the §59.1 1.5 mm/turn
+focus drive installed. `LENS_COUNT_SCALE = 17.0 / 1.5` set in `app.py` (§59.4 step C; verified:
+start_offset 27267, step 1133, span 79333, tol 453/3400, motor-side 1200/2000/60 unchanged).
+**Mirror homing failed on M0 and M1 in every `$M4*`/`$M0*` of both sessions** ("home wait 8000 ms …
+motor disabled") and the firmware carried on into the mode with the mirrors disabled — the §21
+24 V symptom; not investigated, does not touch the focus drive, must be looked at before a sweep.
+
+### 61.1 The optics: the 300 mm is astigmatic by ~0.9 mm of focus (not a scratch, not a smear)
+
+The operator's "smear on all pictures, w10 never under 6" was recorded in M4 with Record on:
+`D:\Project\Cam2439008_20261208_Project_FOCUS_C1_L1_135644_p{0,1}.bay14line` (475 acquired, 379
+written, 66 dropped to writer back-pressure — M4 recording at 4.8 fps overruns two io_writers),
+encoder **−627k → −980k** = 350k c ≈ **1.85 mm** of group travel while holding `↓` at S3.
+
+`tools/flight_edges.py --step 6` over the whole sweep: the centre ROI never drops below **w10 7.5 px**
+across 1.85 mm (10.6 → 7.9 → 7.5 → 8.0 → 8.0): a 200k-count-wide flat valley where a healthy lens
+has a ±4k c V to ~4.5 px (§52.5). The orientation bins split and the split moves with focus, so
+the centre ROI alone was re-measured at every third frame in twelve 15° bins of edge-normal
+orientation (`docs/focus_300mm_astigmatism_20261208/astig_scan.py`, then `astig_plot.py`):
+
+- `astig_summary.png` — width vs (encoder × orientation). Edges with normals **≈ 50–70°** come to
+  focus at **≈ −975k** (7.4 px) and are the worst in the frame everywhere else; edges with normals
+  **≈ 140–175°** (⊥ to the first family) focus at **≈ −770k** (8.7 px). Best-focus-per-orientation
+  fits `e0 + A·cos 2(θ−θ0)`: **A = 87k c, θ0 = 148°** → the two line foci are **≥ 174k c ≈ 0.92 mm**
+  apart (the 60° family is still improving at the end of the sweep, so "≥"). cos 2θ with a 90°
+  period between the sharp families is astigmatism and nothing else; scene depth or vibration
+  cannot rotate the sharp direction by 90° as the focus moves.
+- `astig_pair.png` — one slot of the same building at 3×: at −978k the long edges are crisp and
+  the slot ends trail off along the slot axis; at −770k the ends are square and the long edges
+  thick. `astig_filmstrip.png` — six positions through the sweep.
+- Not exposure: 13–16 % of the frame was clipped (sky), which only blinds the right-hand ROIs.
+
+0.9 mm of astigmatic separation (~35 depths) on axis points at the **focus group held tilted or
+pinched by the new drive** — a one-sided spring preload, the group not square in the 1.5 mm
+carrier, or a stressed clamp ring; tilt gives on-axis astigmatism, decentre alone gives one-sided
+flare. To confirm: loosen the preload/clamp (reversible), same building, ±50k c sweep — a centre
+V to ~4.5 px says the mount; rotate the barrel 90° on the camera — if the sharp pair rotates with
+it, it is in the lens assembly. A crosshair target makes it a one-look test.
+
+### 61.2 AF re-paced: S2, 1133 c per burst, settle floored at the pulse
+
+The first M4 AF on the new drive backed off at a crawl, as §59.3 predicted: 100 c bursts at S0,
+and this motor does **13 c per S0 pulse** (§59.5.4), so 7-pulse bursts, one settle each, 27k c =
+~4 min. S0's raw rate is 870 c/s = **4.6 µm/s** of glass — 20× below the helicoid's S0 at any
+burst length, so no cap can restore the old speed at S0. **S2 on the 1.5 mm drive moves the glass
+1.43 µm per pulse — the tuned rig's S0 (24 c × 60 nm = 1.44 µm) to 1 %**, at 12.3k c/s. So:
+
+- `app.py`: `AF_STRENGTH = 2`, `AF_COUNTS_PER_PULSE = -270` (the probe/preflight still measure the
+  real sign and magnitude; the preflight calibrates S2 directly), and the controller now takes
+  `strength=` and `max_counts_per_burst = 100 × LENS_COUNT_SCALE` (1133 c = **4 pulses per burst**,
+  exactly the pulses-per-burst the legs walked with before). Back-off 27k c ≈ 25 bursts ≈ 20 s;
+  a 1133 c station = 3 + 1 pulses, the old 100 c station's pattern.
+- Unwrap: 12.3k c/s × the 47 ms worst `$ENC` gap (§59.5.2) = ~580 c between reports, 3.5× under the
+  2048 c fold. **Requires the 2026-11-25 firmware.** §59.4 D still applies: read the first run's
+  CSV for 4096 c jumps between consecutive frames with no matching `target`.
+- `autofocus_w10.py`: `settle_counts` ("arrived") is floored per run at **¾ of the measured
+  c/pulse** (`_begin_sweep`, `dataclasses.replace` on a kept `_base_cfg`). 60 c is below one S0
+  pulse but a quarter of an S2 pulse: a target 60–135 c away rounded to 0 pulses (hold forever),
+  135–270 c away overshot and hunted. At S0 the floor is inert (10–18 c). 203 c = 0.06 depth here.
+- `app.py _on_autofocus_run_state(False)`: `focus_panel.resend_strength()` so the PCB goes back to
+  the panel's radio after a run (previously it was left at the AF's strength with the manual
+  spinbox capped for another).
+- Checks: `af_w10_replay.py --self-check`, `test_af_w10_flight.py`, `test_preflight.py` pass; a
+  temp check confirmed settle 202.5 / cap 4 / first back-off line = 4 pulses at S2 and no floor
+  at S0. **Not yet run on the rig.**
+
+### 61.3 Manual focus: hold the arrow, release to stop (`focus_panel.py`)
+
+`↑`/`↓` fired a burst on every keyboard auto-repeat (~30/s) while the PCB consumes one host command
+per frame (209 ms, §59.5.2), so a held key queued dozens of bursts that kept playing after
+release — there is no cancel. Now a key press only starts a hold; one burst goes out, the next
+only after the PCB's `ack: +…` for it **and** the burst's play time (`_PULSE_MS`, mirrors the
+firmware's 3/10 ms ON + 12 ms gap); `keyReleaseEvent` stops it, so at most one burst is ever
+pending and the motor stops within it. No ack in 3 s drops the hold (PCB not in M4/M5, or mute);
+hiding the panel stops it. Buttons and `<`/`>` unchanged. Speed is therefore one burst per
+frame: at S3 ~850 c ≈ 4.5 µm per 0.2 s on this drive — the spinbox step is the lever, up to
+`_MANUAL_MAX_PULSES`.
+
+
+## 62. Three 400 mm: nadir ±25°, sweep cycle fat, helicoid is 3-start (2026-12-13)
+
+The 300 mm / 1.5 mm drive is retired as FUBAR (§61). Plan: three 400 mm on helicoids. Two
+firmware needs for that geometry, and one host-constant correction that the helicoid pitch
+revealed.
+
+### 62.1 Where a sweep spends its time (before this change)
+
+Logged `Swp#` on the old firmware (e.g. 2026-06-23 session): **Net ~2.75–2.86 s**, **Total
+~2.96–3.06 s**. Breakdown of `Sweep()`:
+
+| piece | cost | notes |
+|---|---|---|
+| 13 × camera FPS floor | **2717 ms** | `minTimeBetweenFrames = 209` (4.8 Hz). Hard floor. |
+| `MoveAbsolutePosition` HLFB | usually hidden under the 209 ms wait | outer stations can overrun |
+| `delay(commandDelay)` 10 ms | up to 13×10 even for zero-distance | every station, every sweep |
+| `delay(mechDelayFast)` 20 ms | 13×20 = 260 ms scheduled | mostly overlaps the FPS wait |
+| `delay(picDelayFast)` 60 ms | inside the 209 ms window | edge-triggered; width was fat |
+| `pollAllEncoders()` | **~70–80 ms** | 3 × (`relaySettleMs` 20 + reads); all three every sweep |
+| return to start pose | **~100 ms** | after Net; **kept** — no reverse-sweep capture |
+
+13 × 209 = 2717 ms is already the 2.71 s target. Everything after the last exposure is the only
+fat that can still move Total; within-sweep fat only matters when a move overruns the FPS wait.
+
+### 62.2 Firmware (`Parallax_CLRCR_V2_4.ino`) — not yet flashed
+
+- **`sweepAngleVertical` 60 → 50** (±25° beam tilt) — **Nadir / motor0 only**.
+  `sweepAngleOblique` stays **50** (±25° mechanical mirror → ±50° LOS azimuth); nose/tail
+  unchanged. `attitude.py` `_VERTICAL_TILT_*` ±30→±25; `_OBLIQUE_MIRROR_*` still ±25.
+  `tools/test_attitude.py` updated (28/28).
+- **`pollAllEncoders` → `pollNextEncoder`**: one camera per sweep, round-robin. At 13 frames/sweep
+  each lens is sampled every **~39 frames** (target was ~50). Cost ~20 ms instead of ~75 ms.
+  Same interlock (skip if a focus burst is running/queued); restore the previously selected
+  camera before return. M5 wrap uses the same call.
+- **Post-sweep return kept for all modes (including M1):** after position 13, mirrors return
+  to position 1 with **no capture on the way back**. Shot order is always
+  **1, 2, … 13, (dark return), 1, 2, …**. A reverse sweep was rejected — do not shoot while
+  returning.
+- **`mechDelayFast` 20 → 5**, **`picDelayFast` 60 → 20** (GNSS EXT_EVENT / camera are
+  edge-triggered).
+- **`MoveAbsolutePosition`**: if both axes already report StepsComplete + HLFB at the commanded
+  pose, return immediately — no 10 ms `commandDelay`, no HLFB spin. After the return, the
+  next Sweep()'s first station is a zero-distance move and takes this fast path.
+- Sweep FPS / pulse waits now call `serviceFocusPulse()` (same as M5) so a mid-sweep focus
+  command cannot leave the H-bridge stuck ON for the whole empty wait.
+
+**Measured after first flash (2026-12-13):** one Continuous sweep completed —
+`Swp# 1; Net sweep time 2721` (exactly the 13×209 floor) — then **SAFE ABORT: axis not
+ready before camera trigger** ~1.3 s later; earlier M1 entries often aborted on the first
+station. Focus (M4) kept triggering. Cause: the post-Move “already at pose” fast path
+still **called `Move()`** on the Continuous wrap (return leaves station 0; next Sweep’s
+first station is the same pose). Zero-distance `Move()` briefly clears StepsComplete/HLFB;
+`motionReadyForCapture()` then hard-aborted. M4 never moves, so it lived. Fix (needs
+reflash): skip `Move()` when already at target; `motionReadyForCapture` retries ~50 ms
+before abort; `mechDelayFast` back to **20** (overlaps the FPS wait — free for Net).
+`reportMotionReadiness` no longer calls the aborting ready check.
+
+**Expected after reflash (continuous M1):** Net ≈ 2.72 s, Total ≈ Net + ~20 ms poll +
+~100 ms return ≈ **~2.84 s**. Shot order unchanged: **1…13, dark return, then 1**.
+Nadir-only ±25° (`sweepAngleVertical=50`); oblique still ±25° mechanical.
+
+### 62.3 Helicoid pitch ×3 — where the old number lived
+
+The Pentax helicoid is a **3-start** spiral. Earlier notes used "~17 mm/turn"; that was one
+start''s lead. True group travel ≈ **51 mm per ring turn** → ~180 nm/count (was quoted as 60).
+The AF `W10Config` defaults were tuned *empirically* on that helicoid, so their count values
+are still right for any helicoid camera (`LENS_COUNT_SCALE = 1.0`). What was wrong:
+
+| place | was | now |
+|---|---|---|
+| `app.py` `LENS_COUNT_SCALE` | `17.0/1.5` (=11.33) for the 1.5 mm drive | **`1.0`** (three 400 mm on helicoids) |
+| 1.5 mm drive scale formula | `17/1.5` | **`51.0/1.5` (=34)** if that drive returns |
+| `AF_STRENGTH` / `AF_COUNTS_PER_PULSE` | S2 / −270 (1.5 mm pace match) | **S0 / −24** (helicoid tuned pace) |
+| `af_w10.py` comments, replay/flight scale self-checks | k=`17/1.5` | k=`51/1.5`; max_frames raised |
+| HANDOFF §59 / §61 narrative | historical; left as written | superseded here |
+
+Bite of leaving `17/1.5` on a 1.5 mm drive: every lens-travel distance (step, span, tol,
+back-off beyond take-up) was **3× too short in glass** — AF walked fine relative to a wrong
+depth model. Bite of leaving `17/1.5` on a helicoid 400 mm: the AF would back off ~1.6 mm and
+sweep ~4.7 mm into the stops (§59.2). Both fixed by `LENS_COUNT_SCALE = 1.0` for the current
+rig.
+
+Checks: `tools/test_attitude.py` 28/28, `tools/af_w10_replay.py --self-check`,
+`tools/test_af_w10_flight.py` OK. Flash the ClearCore before measuring cycle time.
