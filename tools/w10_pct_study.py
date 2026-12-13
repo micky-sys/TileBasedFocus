@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 from capture.af_w10 import fit_v, depth_counts
 
 STATS = ["w2", "w5", "w10", "w15", "w20", "w30", "w50", "k30", "k100", "k300"]
-MIN_EDGES, CLOUD = 300, 22000.0
+MIN_EDGES, CLOUD = 300, 45000.0  # match capture.psf_w10.CLOUD_MEAN (16-bit scale)
 
 
 def load(path):

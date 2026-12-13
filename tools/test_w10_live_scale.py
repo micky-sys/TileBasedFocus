@@ -10,7 +10,7 @@ wrong number -- it is that both reliability gates are dead, because they compare
 absolute 16-bit levels that 14-bit data can never reach:
   * the saturation gate (g >= 65000) -- 14-bit data tops out at 16383, so a clipped ROI is
     scored instead of skipped,
-  * the cloud gate (med_mean > CLOUD_MEAN=22000) -- so a cloud frame is reported as a good one.
+  * the cloud gate (med_mean > CLOUD_MEAN) -- so a cloud frame is reported as a good one.
 
     py -3 tools/test_w10_live_scale.py
 """
@@ -23,7 +23,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np  # noqa: E402
 
 from capture.psf_w10 import (  # noqa: E402
-    CLOUD_MEAN, crop_rois, frame_ok, score_rois, score_rois_raw14,
+    CLOUD_MEAN, crop_rois, frame_ok, gate_reason, score_rois, score_rois_raw14,
 )
 from test_w10_live import synthetic_frame  # noqa: E402
 
@@ -46,11 +46,12 @@ def main() -> int:
     # not corrupt the measurement, so the damage is confined to the gates below.
     assert abs(shifted["w10"] - unshifted["w10"]) < 0.01, (unshifted["w10"], shifted["w10"])
 
-    # ...but the gates go with the scale. This frame is bright enough to be rejected at the
-    # scale psf_w10 is calibrated for, and is silently accepted at the slot's own scale.
+    # Gates compare absolute 16-bit levels: 14-bit data can never trip CLOUD_MEAN.
     assert 16383 < CLOUD_MEAN, "a 14-bit frame can never reach the cloud threshold"
-    assert shifted["med_mean"] > CLOUD_MEAN and not frame_ok(shifted)
-    assert unshifted["med_mean"] < CLOUD_MEAN and frame_ok(unshifted)
+    assert unshifted["med_mean"] < CLOUD_MEAN
+    assert gate_reason(dict(w10=5.0, n_edges=2000, n_roi=4, med_mean=CLOUD_MEAN + 1.0)) == "cloud"
+    # A mid-tone scene (hist ~40 % FS → med_mean ~26k) must pass after the 2026-12-13 raise.
+    assert frame_ok(dict(w10=7.5, n_edges=2000, n_roi=2, med_mean=27200.0, enc_stale=0))
 
     print("ok -- live scorer must shift 14 -> 16 before score_rois")
     return 0

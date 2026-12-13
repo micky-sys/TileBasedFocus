@@ -29,7 +29,7 @@ from capture.af_w10 import (  # noqa: E402
 )
 
 MIN_EDGES = 300
-CLOUD_MEAN = 22000.0
+CLOUD_MEAN = 45000.0  # match capture.psf_w10.CLOUD_MEAN (16-bit scale)
 RISE_PX = 0.3            # "depth of focus": counts either side of the vertex that add 0.3 px to w10
 _RUN_RE = re.compile(r"_(FOCUS_C\d_\d{6}|\d{6})_L\d+_S(\d+)_F(\d+)")
 
